@@ -2,6 +2,9 @@
 //| EMAGuard.mq5 — YOU open the trades by hand, the EA checks them
 //|                (demo only unless AllowRealAccount=true)
 //|
+//| v6.30  The ladder state (step, base lot, open step, per-order flags) is also saved to a file in MQL5\Files
+//|        (EMAGuard_state_<symbol>_<account>.txt) and restored when the EA starts. Before, the step went back to 1
+//|        whenever MT5 was restarted without a clean shutdown (the terminal's own saved-variables file stayed empty).
 //| v6.20  AllowPendings (default TRUE): your pending orders are kept. Nothing is checked while pending; the checks
 //|        run when one FILLS: first order of a step -> EMA table (if UseEmaFilter), SL/TP, lot limit;
 //|        old step still open -> opposite direction is closed at once, same direction is an extra order (steps 2+).
@@ -32,7 +35,7 @@
 //| 1 point = $0.01 of gold price. EMAAI / AIGold trades (other magics) are not touched.
 //+------------------------------------------------------------------+
 #property copyright "EMAGuard"
-#property version   "6.20"
+#property version   "6.30"
 #property strict
 
 #include <Trade\Trade.mqh>
@@ -68,6 +71,8 @@ int      g_hM = INVALID_HANDLE, g_hS = INVALID_HANDLE;
 double   g_token = 0.0, g_boxLot = 0.0;
 double   SLDist = 0.0, TPMin = 0.0;
 string   g_gvLock, g_gvBeat, g_gvBox, g_pre;   // g_pre: prefix of the step state (symbol + account)
+string   g_stateFile, g_lastSnap;
+bool     g_saveFailed = false;
 datetime g_lastClean = 0, g_lastWarn = 0;
 bool     g_wasOff = false, g_boxLocked = false;
 
@@ -102,6 +107,58 @@ double LimitFor(const int step) {
   const double u = VolStep();
   const double raw = G("base") * MathPow(LadderMult, step - 1);
   return NormLot(u > 0 ? MathFloor(raw / u + 0.5 + 1e-7) * u : raw);
+}
+
+//--- state file: survives a restart of MT5 --------------------------------
+bool IsStateName(const string n) {
+  return StringFind(n, g_pre) == 0 || StringFind(n, "EMAG_") == 0 || n == g_gvBox;
+}
+string Snapshot() {
+  string out = "";
+  const int total = GlobalVariablesTotal();
+  for (int i = 0; i < total; i++) {
+    const string n = GlobalVariableName(i);
+    if (IsStateName(n)) out += n + "=" + DoubleToString(GlobalVariableGet(n), 8) + "\n";
+  }
+  return out;
+}
+// written only when something changed; written to a temp file first, then moved over the real one
+void SaveState() {
+  if (g_stateFile == "" || g_pre == "") return;         // the EA did not finish starting
+  const string snap = Snapshot();
+  if (snap == g_lastSnap) return;
+  const string tmp = g_stateFile + ".tmp";
+  const int h = FileOpen(tmp, FILE_WRITE | FILE_TXT | FILE_ANSI);
+  bool ok = (h != INVALID_HANDLE);
+  if (ok) { FileWriteString(h, snap); FileClose(h); ok = FileMove(tmp, 0, g_stateFile, FILE_REWRITE); }
+  if (ok) { g_lastSnap = snap; g_saveFailed = false; }
+  else if (!g_saveFailed) { g_saveFailed = true; PrintFormat("EMAGuard: could not save the state file %s (error %d)", g_stateFile, GetLastError()); }
+}
+// the file is always at least as new as the terminal's own variables, so it replaces them
+void LoadState() {
+  if (!FileIsExist(g_stateFile)) return;
+  const int h = FileOpen(g_stateFile, FILE_READ | FILE_TXT | FILE_ANSI);
+  if (h == INVALID_HANDLE) return;
+  string names[]; double vals[];
+  int n = 0;
+  while (!FileIsEnding(h)) {
+    string ln = FileReadString(h);
+    StringTrimLeft(ln); StringTrimRight(ln);
+    const int eq = StringFind(ln, "=");
+    if (eq <= 0) continue;
+    const string name = StringSubstr(ln, 0, eq);
+    if (!IsStateName(name)) continue;
+    ArrayResize(names, n + 1); ArrayResize(vals, n + 1);
+    names[n] = name; vals[n] = StringToDouble(StringSubstr(ln, eq + 1)); n++;
+  }
+  FileClose(h);
+  if (n == 0) return;                                   // empty file: keep what the terminal has
+  for (int i = GlobalVariablesTotal() - 1; i >= 0; i--) {
+    const string gn = GlobalVariableName(i);
+    if (IsStateName(gn)) GlobalVariableDel(gn);
+  }
+  for (int i = 0; i < n; i++) GlobalVariableSet(names[i], vals[i]);
+  PrintFormat("EMAGuard: restored %d saved state values from %s", n, g_stateFile);
 }
 
 //--- one-chart lock ---------------------------------------------------
@@ -166,8 +223,11 @@ int OnInit() {
   trade.SetTypeFillingBySymbol(s);
   trade.SetExpertMagicNumber(ManagedMagic);
   g_pre = StringFormat("EMAG5_%s_%I64d_", s, AccountInfoInteger(ACCOUNT_LOGIN));
-  if (!GlobalVariableCheck(g_pre + "step")) S("step", 1);
   g_gvBox = StringFormat("EMAGuard_box_%s_%I64d", s, AccountInfoInteger(ACCOUNT_LOGIN));
+  g_stateFile = StringFormat("EMAGuard_state_%s_%I64d.txt", s, AccountInfoInteger(ACCOUNT_LOGIN));
+  g_lastSnap = "";
+  LoadState();
+  if (!GlobalVariableCheck(g_pre + "step")) S("step", 1);
   g_boxLot = GlobalVariableCheck(g_gvBox) ? GlobalVariableGet(g_gvBox) : BoxLot;
   if (g_boxLot <= 0.0 || g_boxLot > MaxFirstLot) g_boxLot = MathMin(BoxLot, MaxFirstLot);
   g_boxLocked = false;
@@ -180,7 +240,7 @@ int OnInit() {
     Place(BTN_SELL, OBJ_BUTTON, 50, 34, clrWhite, clrFireBrick);
     ChartRedraw();
   }
-  PrintFormat("EMAGuard 6.20 started on %s, account %I64d (%s): EMA filter %s, pendings %s, SL %d, TP %d, win >= %.0f points, step 1 up to %.2f, x%.1f, %d steps; now step %d%s",
+  PrintFormat("EMAGuard 6.30 started on %s, account %I64d (%s): EMA filter %s, pendings %s, SL %d, TP %d, win >= %.0f points, step 1 up to %.2f, x%.1f, %d steps; now step %d%s",
               s, AccountInfoInteger(ACCOUNT_LOGIN), IsDemo() ? "DEMO" : "REAL", UseEmaFilter ? "ON" : "OFF", AllowPendings ? "kept" : "deleted", SLPoints, TPPoints, TPPoints * WinPercent / 100.0,
               MaxFirstLot, LadderMult, LadderSteps, StepNow(), GroupActive() ? " (trade open)" : "");
   EventSetMillisecondTimer(250);
@@ -200,6 +260,7 @@ void OnDeinit(const int reason) {
   ObjectDelete(0, WARN);
   ObjectDelete(0, BOX);
   if (reason == REASON_REMOVE || reason == REASON_PARAMETERS) GlobalVariableDel(g_gvBox);
+  SaveState();
   Comment("");
 }
 
@@ -609,7 +670,7 @@ void Panel() {
   string state;
   if (active) state = StringFormat("STEP %d of %d: %s open %.2f of %.2f", step, LadderSteps, G("dir") > 0 ? "BUY" : "SELL", openVol, limit);
   else state = StringFormat("next: STEP %d of %d, %s %.2f", step, LadderSteps, step <= 1 ? "one order up to" : "total up to", limit);
-  Comment(StringFormat("EMAGuard 6.20  %s  %s\nM1 EMA%d %.2f  EMA%d %.2f  price %.2f\nfirst order: %s\n%s\nSL %d locked   TP min %d   win >= %.0f points%s",
+  Comment(StringFormat("EMAGuard 6.30  %s  %s\nM1 EMA%d %.2f  EMA%d %.2f  price %.2f\nfirst order: %s\n%s\nSL %d locked   TP min %d   win >= %.0f points%s",
                        _Symbol, IsDemo() ? "DEMO" : "REAL", EmaMid, m, EmaSlow, s, price, sides, state, SLPoints, TPPoints, TPPoints * WinPercent / 100.0,
                        AllowPendings ? StringFormat("\npending orders: %d (checked when they fill)", CountMyPendings()) : "\npending orders: deleted"));
 }
@@ -628,7 +689,7 @@ void Work() {
   int members, unknown; double openVol; bool leaderOpen;
   GroupInfo(tk, n, members, openVol, leaderOpen, unknown);
 
-  if (GroupActive() && members == 0 && !Finalize()) { Panel(); return; }   // waiting for the closing deal
+  if (GroupActive() && members == 0 && !Finalize()) { SaveState(); Panel(); return; }   // waiting for the closing deal
 
   if (!GroupActive()) {
     if (n > 0) NewLeader(tk[0]);                          // one first order at a time; the rest next round
@@ -644,6 +705,7 @@ void Work() {
     }
   }
   CleanOldKeys();
+  SaveState();
   Panel();
 }
 
