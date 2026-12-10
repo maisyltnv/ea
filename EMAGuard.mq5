@@ -2,6 +2,10 @@
 //| EMAGuard.mq5 — YOU open the trades by hand, the EA checks them
 //|                (demo only unless AllowRealAccount=true)
 //|
+//| v6.20  AllowPendings (default TRUE): your pending orders are kept. Nothing is checked while pending; the checks
+//|        run when one FILLS: first order of a step -> EMA table (if UseEmaFilter), SL/TP, lot limit;
+//|        old step still open -> opposite direction is closed at once, same direction is an extra order (steps 2+).
+//|        A step may start in either direction (BUY 0.10 wins -> next step SELL 0.25 is fine).
 //| v6.10  UseEmaFilter (default FALSE): false = no EMA check, BUY or SELL freely; true = the EMA table below.
 //|        Either way only ONE direction at a time: extra orders must match the first order's direction.
 //| v6.00  5 steps, each x2.5 of the step before (rounded to the nearest lot step):
@@ -23,12 +27,12 @@
 //|        EMA26 < EMA50, price above EMA26 : BUY ok,     SELL ok
 //|        EMA26 = EMA50 : both closed.
 //| SL is LOCKED. TP may be moved, never closer to the first order's entry than TPPoints.
-//| Pending orders are deleted. You can close any position by hand whenever you like.
+//| Pending orders are kept when AllowPendings=true (deleted when false). You can close any position by hand whenever you like.
 //| Algo Trading OFF: red warning + alert; EMAGuard CANNOT protect then.
 //| 1 point = $0.01 of gold price. EMAAI / AIGold trades (other magics) are not touched.
 //+------------------------------------------------------------------+
 #property copyright "EMAGuard"
-#property version   "6.10"
+#property version   "6.20"
 #property strict
 
 #include <Trade\Trade.mqh>
@@ -52,7 +56,7 @@ input int    LadderSteps      = 5;       // after this step -> step 1 again
 input bool   ShowButtons      = true;    // BUY / SELL buttons on the chart
 input group "Behaviour"
 input bool   LockSLTP         = true;    // enforce the SL lock and the minimum TP
-input bool   DeletePendings   = true;    // delete your pending orders
+input bool   AllowPendings    = true;    // true: keep your pending orders (checked when they fill); false: delete them
 input int    AdoptSeconds     = 60;      // first order already open longer than this when first seen: adopted, not checked
 input int    MaxTries         = 10;      // failed SL/TP or trim attempts before the position is closed for safety
 
@@ -176,8 +180,8 @@ int OnInit() {
     Place(BTN_SELL, OBJ_BUTTON, 50, 34, clrWhite, clrFireBrick);
     ChartRedraw();
   }
-  PrintFormat("EMAGuard 6.10 started on %s, account %I64d (%s): EMA filter %s, SL %d, TP %d, win >= %.0f points, step 1 up to %.2f, x%.1f, %d steps; now step %d%s",
-              s, AccountInfoInteger(ACCOUNT_LOGIN), IsDemo() ? "DEMO" : "REAL", UseEmaFilter ? "ON" : "OFF", SLPoints, TPPoints, TPPoints * WinPercent / 100.0,
+  PrintFormat("EMAGuard 6.20 started on %s, account %I64d (%s): EMA filter %s, pendings %s, SL %d, TP %d, win >= %.0f points, step 1 up to %.2f, x%.1f, %d steps; now step %d%s",
+              s, AccountInfoInteger(ACCOUNT_LOGIN), IsDemo() ? "DEMO" : "REAL", UseEmaFilter ? "ON" : "OFF", AllowPendings ? "kept" : "deleted", SLPoints, TPPoints, TPPoints * WinPercent / 100.0,
               MaxFirstLot, LadderMult, LadderSteps, StepNow(), GroupActive() ? " (trade open)" : "");
   EventSetMillisecondTimer(250);
   return INIT_SUCCEEDED;
@@ -458,13 +462,24 @@ void CleanOldKeys() {
   }
 }
 
+int CountMyPendings() {
+  int c = 0;
+  for (int i = OrdersTotal() - 1; i >= 0; i--) {
+    const ulong ot = OrderGetTicket(i);
+    if (ot == 0 || OrderGetString(ORDER_SYMBOL) != _Symbol || OrderGetInteger(ORDER_MAGIC) != ManagedMagic) continue;
+    const ENUM_ORDER_TYPE type = (ENUM_ORDER_TYPE)OrderGetInteger(ORDER_TYPE);
+    if (type != ORDER_TYPE_BUY && type != ORDER_TYPE_SELL) c++;
+  }
+  return c;
+}
+
 void DeleteMyPendings() {
   for (int i = OrdersTotal() - 1; i >= 0; i--) {
     const ulong ot = OrderGetTicket(i);
     if (ot == 0 || OrderGetString(ORDER_SYMBOL) != _Symbol || OrderGetInteger(ORDER_MAGIC) != ManagedMagic) continue;
     const ENUM_ORDER_TYPE type = (ENUM_ORDER_TYPE)OrderGetInteger(ORDER_TYPE);
     if (type == ORDER_TYPE_BUY || type == ORDER_TYPE_SELL) continue;     // a market order being filled
-    if (trade.OrderDelete(ot)) PrintFormat("EMAGuard: DELETED pending order #%I64u — entries are by market only", ot);
+    if (trade.OrderDelete(ot)) PrintFormat("EMAGuard: DELETED pending order #%I64u — AllowPendings is false", ot);
     else PrintFormat("EMAGuard: delete pending #%I64u failed (%s)", ot, trade.ResultRetcodeDescription());
   }
 }
@@ -594,8 +609,9 @@ void Panel() {
   string state;
   if (active) state = StringFormat("STEP %d of %d: %s open %.2f of %.2f", step, LadderSteps, G("dir") > 0 ? "BUY" : "SELL", openVol, limit);
   else state = StringFormat("next: STEP %d of %d, %s %.2f", step, LadderSteps, step <= 1 ? "one order up to" : "total up to", limit);
-  Comment(StringFormat("EMAGuard 6.10  %s  %s\nM1 EMA%d %.2f  EMA%d %.2f  price %.2f\nfirst order: %s\n%s\nSL %d locked   TP min %d   win >= %.0f points",
-                       _Symbol, IsDemo() ? "DEMO" : "REAL", EmaMid, m, EmaSlow, s, price, sides, state, SLPoints, TPPoints, TPPoints * WinPercent / 100.0));
+  Comment(StringFormat("EMAGuard 6.20  %s  %s\nM1 EMA%d %.2f  EMA%d %.2f  price %.2f\nfirst order: %s\n%s\nSL %d locked   TP min %d   win >= %.0f points%s",
+                       _Symbol, IsDemo() ? "DEMO" : "REAL", EmaMid, m, EmaSlow, s, price, sides, state, SLPoints, TPPoints, TPPoints * WinPercent / 100.0,
+                       AllowPendings ? StringFormat("\npending orders: %d (checked when they fill)", CountMyPendings()) : "\npending orders: deleted"));
 }
 
 //--- main -------------------------------------------------------------
@@ -605,7 +621,7 @@ void Work() {
   if (!CanTrade()) { WarnOff(); return; }                 // nothing can be sent: warn, do not retry
   if (g_wasOff) { g_wasOff = false; ObjectDelete(0, WARN); Print("EMAGuard: trading is allowed again"); }
   if (!TerminalInfoInteger(TERMINAL_CONNECTED)) { Comment("EMAGuard: NOT CONNECTED"); return; }
-  if (DeletePendings) DeleteMyPendings();
+  if (!AllowPendings) DeleteMyPendings();
 
   ulong tk[];
   const int n = MyPositions(tk);
