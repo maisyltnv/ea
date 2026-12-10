@@ -2,15 +2,20 @@
 //| EMAGuard.mq5 — YOU open the trades by hand, the EA checks them
 //|                (demo only unless AllowRealAccount=true)
 //|
+//| v6.10  UseEmaFilter (default FALSE): false = no EMA check, BUY or SELL freely; true = the EMA table below.
+//|        Either way only ONE direction at a time: extra orders must match the first order's direction.
+//| v6.00  5 steps, each x2.5 of the step before (rounded to the nearest lot step):
+//|        from 0.10 : 0.10, 0.25, 0.63, 1.56, 3.91      from 0.01 : 0.01, 0.03, 0.06, 0.16, 0.39
+//|        WARNING: one SL at step 5 from 0.10 is about -$1,955 (3.91 lot x 500 points).
 //| v5.00  Ladder in STEPS. A step starts with your FIRST order and ends when all its orders are closed.
 //|   Step 1 : ONE order only, up to MaxFirstLot (0.10).
-//|   Step 2 : several orders, open total up to 2 x the step-1 lot.   Step 3 : up to 4 x.
+//|   Steps 2..LadderSteps : several orders, open total up to step-1 lot x LadderMult^(step-1).
 //|   An order bigger than what is left is CUT DOWN (partial close), not rejected.
 //|   First order of a step : must pass the EMA table; SL = SLPoints (500), TP = TPPoints (750).
 //|   Extra orders          : same direction, no EMA check, same SL and TP PRICES as the first order
 //|                           (move the first order's TP and they follow). None after the first is closed.
 //|   WIN : the first order closes with >= WinPercent (80%) of TPPoints = 600 points, by TP or by hand.
-//|         Win -> next step; anything else, or after step 3 -> step 1.
+//|         Win -> next step; anything else, or after the last step -> step 1.
 //| EMA table (M1 EMA26 / EMA50, current bid price, checked only at open):
 //|        EMA26 > EMA50, price above EMA26 : BUY ok,     SELL closed
 //|        EMA26 > EMA50, price under EMA26 : BUY ok,     SELL ok
@@ -23,7 +28,7 @@
 //| 1 point = $0.01 of gold price. EMAAI / AIGold trades (other magics) are not touched.
 //+------------------------------------------------------------------+
 #property copyright "EMAGuard"
-#property version   "5.00"
+#property version   "6.10"
 #property strict
 
 #include <Trade\Trade.mqh>
@@ -32,6 +37,7 @@ input group "Safety"
 input bool   AllowRealAccount = true;    // false: refuses to run on any non-demo account
 input long   ManagedMagic     = 0;       // 0 = trades you open by hand
 input group "Rules (M1)"
+input bool   UseEmaFilter     = false;   // true: the first order of a step must pass the EMA26/EMA50 table; false: BUY or SELL freely
 input int    EmaMid           = 26;
 input int    EmaSlow          = 50;
 input int    SLPoints         = 500;     // SL from the first order, gold points (500 = $5.00 of price), locked
@@ -41,8 +47,8 @@ input group "Lot ladder"
 input double MaxFirstLot      = 0.10;    // step 1: one order up to this lot
 input double BoxLot           = 0.10;    // starting value of the lot box on the chart
 input bool   UseLadder        = true;    // false: every trade is step 1
-input double LadderMult       = 2.0;     // step limit multiplier after each win
-input int    LadderSteps      = 3;       // after this step -> step 1 again
+input double LadderMult       = 2.5;     // step limit multiplier after each win
+input int    LadderSteps      = 5;       // after this step -> step 1 again
 input bool   ShowButtons      = true;    // BUY / SELL buttons on the chart
 input group "Behaviour"
 input bool   LockSLTP         = true;    // enforce the SL lock and the minimum TP
@@ -86,8 +92,12 @@ int StepNow() {
   if (!UseLadder || s < 1 || s > LadderSteps || (s > 1 && G("base") <= 0.0)) return 1;
   return s;
 }
+// step limits are rounded to the NEAREST lot step (0.625 -> 0.63, 1.5625 -> 1.56, 3.906 -> 3.91)
 double LimitFor(const int step) {
-  return step <= 1 ? NormLot(MaxFirstLot) : NormLot(G("base") * MathPow(LadderMult, step - 1));
+  if (step <= 1) return NormLot(MaxFirstLot);
+  const double u = VolStep();
+  const double raw = G("base") * MathPow(LadderMult, step - 1);
+  return NormLot(u > 0 ? MathFloor(raw / u + 0.5 + 1e-7) * u : raw);
 }
 
 //--- one-chart lock ---------------------------------------------------
@@ -166,8 +176,8 @@ int OnInit() {
     Place(BTN_SELL, OBJ_BUTTON, 50, 34, clrWhite, clrFireBrick);
     ChartRedraw();
   }
-  PrintFormat("EMAGuard 5.00 started on %s, account %I64d (%s): SL %d, TP %d, win >= %.0f points, step 1 up to %.2f, x%.1f, %d steps; now step %d%s",
-              s, AccountInfoInteger(ACCOUNT_LOGIN), IsDemo() ? "DEMO" : "REAL", SLPoints, TPPoints, TPPoints * WinPercent / 100.0,
+  PrintFormat("EMAGuard 6.10 started on %s, account %I64d (%s): EMA filter %s, SL %d, TP %d, win >= %.0f points, step 1 up to %.2f, x%.1f, %d steps; now step %d%s",
+              s, AccountInfoInteger(ACCOUNT_LOGIN), IsDemo() ? "DEMO" : "REAL", UseEmaFilter ? "ON" : "OFF", SLPoints, TPPoints, TPPoints * WinPercent / 100.0,
               MaxFirstLot, LadderMult, LadderSteps, StepNow(), GroupActive() ? " (trade open)" : "");
   EventSetMillisecondTimer(250);
   return INIT_SUCCEEDED;
@@ -201,6 +211,7 @@ bool Market(double &m, double &s, double &price) {
 
 // the entry table: with-trend side always, counter-trend side only after price crossed EMA26
 bool Allowed(const bool isBuy, const double m, const double s, const double price) {
+  if (!UseEmaFilter) return true;
   if (m > s) return isBuy ? true : price < m;
   if (m < s) return isBuy ? price > m : true;
   return false;
@@ -338,8 +349,8 @@ void NewLeader(const ulong ticket) {
   }
   if (!Has("ok", id)) {
     if (!byButton) {
-      double m, s, price;
-      if (!Market(m, s, price)) return;                                            // decide on the next tick
+      double m = 0.0, s = 0.0, price = 0.0;
+      if (UseEmaFilter && !Market(m, s, price)) return;                            // decide on the next tick
       if (!Allowed(isBuy, m, s, price)) {
         ClosePos(ticket, StringFormat("%s not allowed: EMA%d %.2f EMA%d %.2f price %.2f", isBuy ? "BUY" : "SELL", EmaMid, m, EmaSlow, s, price));
         return;
@@ -490,8 +501,8 @@ void OpenByButton(const bool isBuy) {
     lot = NormLot(G("glimit") - openVol);
     sl = G("gsl"); tp = G("gtp");
   } else {
-    double m, s, price;
-    if (!Market(m, s, price)) { Refused(side, "EMA values not ready"); return; }
+    double m = 0.0, s = 0.0, price = 0.0;
+    if (UseEmaFilter && !Market(m, s, price)) { Refused(side, "EMA values not ready"); return; }
     if (!Allowed(isBuy, m, s, price)) { Refused(side, StringFormat("EMA%d %.2f EMA%d %.2f price %.2f", EmaMid, m, EmaSlow, s, price)); return; }
     const int step = StepNow();
     string why;
@@ -578,11 +589,12 @@ void Panel() {
   }
   double m = 0.0, s = 0.0, price = 0.0;
   string sides = "waiting";
-  if (Market(m, s, price)) sides = StringFormat("BUY %s   SELL %s", Allowed(true, m, s, price) ? "allowed" : "NOT allowed", Allowed(false, m, s, price) ? "allowed" : "NOT allowed");
+  if (!UseEmaFilter) { Market(m, s, price); sides = "EMA filter OFF: BUY or SELL (one direction at a time)"; }
+  else if (Market(m, s, price)) sides = StringFormat("BUY %s   SELL %s", Allowed(true, m, s, price) ? "allowed" : "NOT allowed", Allowed(false, m, s, price) ? "allowed" : "NOT allowed");
   string state;
   if (active) state = StringFormat("STEP %d of %d: %s open %.2f of %.2f", step, LadderSteps, G("dir") > 0 ? "BUY" : "SELL", openVol, limit);
   else state = StringFormat("next: STEP %d of %d, %s %.2f", step, LadderSteps, step <= 1 ? "one order up to" : "total up to", limit);
-  Comment(StringFormat("EMAGuard 5.00  %s  %s\nM1 EMA%d %.2f  EMA%d %.2f  price %.2f\nfirst order: %s\n%s\nSL %d locked   TP min %d   win >= %.0f points",
+  Comment(StringFormat("EMAGuard 6.10  %s  %s\nM1 EMA%d %.2f  EMA%d %.2f  price %.2f\nfirst order: %s\n%s\nSL %d locked   TP min %d   win >= %.0f points",
                        _Symbol, IsDemo() ? "DEMO" : "REAL", EmaMid, m, EmaSlow, s, price, sides, state, SLPoints, TPPoints, TPPoints * WinPercent / 100.0));
 }
 
